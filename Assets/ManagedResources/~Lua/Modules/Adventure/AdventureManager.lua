@@ -268,6 +268,26 @@ function this.GetTrainLeftTimes()
     return left
 end
 
+--今日真正能点几次快速训练 = min(日限剩余, 免费次数 + 道具105 + 钻石购买剩余次数)
+--只按日限显示会出现「剩余 3/3 却点不出奖励」：免费次数和特权33(训练特权)购买次数都耗尽时，
+--服务端会走到买 10015 的链路并抛 OVER_LIMIT(20123)「超过上限」。
+function this.GetTrainAvailableTimes()
+    local leftTimes = this.GetTrainLeftTimes()
+    if leftTimes <= 0 then
+        return 0
+    end
+    local payLeft = this.GetSandFastBattleCount()
+        + BagManager.GetItemCountById(105)
+        + PrivilegeManager.GetPrivilegeRemainValue(33)
+    if payLeft < leftTimes then
+        leftTimes = payLeft
+    end
+    if leftTimes < 0 then
+        leftTimes = 0
+    end
+    return leftTimes
+end
+
 --记录一次快速训练（仅在服务端返回成功后调用）
 function this.AddTrainUsedTimes()
     local key = PlayerManager.uid .. "trainDayUsed"

@@ -379,8 +379,8 @@ function AdventureMainPanel:RefreshBoxRedState()
 end
 
 function AdventureMainPanel:ClickFastBattle()
-    --快速训练每日次数上限（含免费次数）：用完后直接拦住，不再发请求（服务端仍会二次校验）
-    if (AdventureManager.GetTrainLeftTimes() <= 0) then
+    --快速训练可用次数（日限 与 免费/道具/钻石购买 取小）：用完后直接拦住，不再发请求（服务端仍会二次校验）
+    if (AdventureManager.GetTrainAvailableTimes() <= 0) then
         PopupTipPanel.ShowTipByLanguageId(10342)
         return
     end

@@ -539,8 +539,8 @@ function this:RefreshQuickTrain()
     end
 
     local freeTimes = AdventureManager.GetSandFastBattleCount()
-    --今日日限用完时不再亮快速训练红点
-    return freeTimes > 0 and AdventureManager.GetTrainLeftTimes() > 0
+    --今日日限用完、或免费/道具/钻石购买三条途径都空时不再亮快速训练红点
+    return freeTimes > 0 and AdventureManager.GetTrainAvailableTimes() > 0
 end
 
 return this

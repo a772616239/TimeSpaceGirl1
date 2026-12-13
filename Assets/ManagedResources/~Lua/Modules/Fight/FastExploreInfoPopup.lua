@@ -187,10 +187,10 @@ end
 
 -- 刷新道具数量
 function this.RefreshItemNum()
-    --按钮文字显示「今日剩余次数（X/每日上限）」，日限用完后置灰
-    local leftTimes = AdventureManager.GetTrainLeftTimes()
-    this.trainTime.text = string.format(GetLanguageStrById(11021), leftTimes, AdventureManager.TRAIN_DAILY_MAX)
-    Util.SetGray(this.btnTrain, leftTimes <= 0)
+    --按钮文字显示「今日可用次数（X/每日上限）」，无可用次数（日限用完或三条支付途径都空）时置灰
+    local availTimes = AdventureManager.GetTrainAvailableTimes()
+    this.trainTime.text = string.format(GetLanguageStrById(11021), availTimes, AdventureManager.TRAIN_DAILY_MAX)
+    Util.SetGray(this.btnTrain, availTimes <= 0)
 
     local freeTimes = AdventureManager.GetSandFastBattleCount()
     if not costItem then
@@ -201,7 +201,7 @@ function this.RefreshItemNum()
     else
         costItem:OnOpen(false, {16, 50}, 0.6)
     end
-    costItem.gameObject:SetActive(freeTimes <= 0 and leftTimes > 0)
+    costItem.gameObject:SetActive(freeTimes <= 0 and availTimes > 0)
 end
 
 -- 概率获得显示的道具
@@ -362,8 +362,8 @@ end
 
 -- 训练
 function this.Train()
-    --每日次数上限（含免费次数）：用完后直接拦住，不再发请求（服务端仍会二次校验）
-    if AdventureManager.GetTrainLeftTimes() <= 0 then
+    --今日可用次数（日限 与 免费/道具/钻石购买 取小）：用完后直接拦住，不再发请求（服务端仍会二次校验）
+    if AdventureManager.GetTrainAvailableTimes() <= 0 then
         PopupTipPanel.ShowTipByLanguageId(10342)
         return
     end

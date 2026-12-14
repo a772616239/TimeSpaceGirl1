@@ -10,7 +10,8 @@
     {"name":"CDP_PORT","type":"string","default":"","description":"复用已在运行的已登录浏览器（AdsPower/SunBrowser）的调试端口，find_browser_cdp.py 反查。留空=用本机 Chrome 的登录态副本"},
     {"name":"ADSPOWER_PROFILES","type":"string","default":"","description":"换号顺序（逗号分隔的 AdsPower user_id，排最前）。留空=按额度台账自动排。🔴 号池有 6 个但换号链默认只试 3 个，要覆盖就得显式写这里"},
     {"name":"PROVIDER_TIMEOUT","type":"string","default":"240","description":"单次等图上限（秒）。默认 240 而不是 driver 自带的 360：实测第一次常撞 5 分钟超时、重试 60s 就成，把第一轮压短能让最坏耗时从 10 分钟降到 7 分钟"},
-    {"name":"SECOND_PROVIDER","type":"choice","choices":["gemini","none"],"default":"gemini","description":"仅 chatgpt_web：GPT 额度用尽后**不换号**，在同一台浏览器上换哪条通道接着画（默认 gemini）。两条通道都画不了才进换号链；none=老行为（GPT 空即换号，白扔这个号的 Gemini 额度）"},
+    {"name":"GOOGLE_ART","type":"bool","default":false,"description":"🔴 谷歌（Gemini / gemini.google.com）出图总开关，**默认关**。Google 封号太狠（2026-10-30 因出图节奏被判绕过用量限制直接封号），关掉后本 job 只走 GPT：SECOND_PROVIDER 一律按 none 处理，GPT 额度空了直接换号，绝不再碰 Gemini。只有要临时验证 Gemini 通道时才勾上"},
+    {"name":"SECOND_PROVIDER","type":"choice","choices":["gemini","none"],"default":"none","description":"仅 chatgpt_web 且 GOOGLE_ART=true 时才有意义：GPT 额度用尽后**不换号**，在同一台浏览器上换哪条通道接着画。默认 none（GPT 空即换号）；GOOGLE_ART=false 时这里填 gemini 也会被忽略"},
     {"name":"GEM_TIMEOUT","type":"string","default":"300","description":"gemini 那条单张等图上限（秒）。超时即判这条通道不可用、继续换号"},
     {"name":"GEN_PACE","type":"boolean","default":true,"description":"出图节奏闸门（scripts/image/gen_pace.py）。开着=按账号限速（最小间隔/小时上限/日上限）。本 job 并发，闸门按账号记，所以并行构建会自己排队，不会叠加成高速率"},
     {"name":"GEN_MIN_GAP","type":"string","default":"180","description":"同一个 Gemini/Google 账号两张图之间至少隔多少秒（带 ±30% 抖动）。默认 180；被封前实测是 46 秒"},
@@ -98,6 +99,11 @@ mkdir -p "$TS_RUN_DIR/logs" "$TS_RUN_DIR/artifacts"
   echo "工程：$PROJ @ $(git rev-parse --short HEAD 2>/dev/null)"
   echo "模式：$MODE   ${TR_ONLY:+只做 $TR_ONLY   }强制重做：$FORCE   写回资源：$WRITE"
   echo "出图：${PROVIDER}${CDP_PORT:+  CDP=${CDP_PORT}}${ADSPOWER_PROFILES:+  号序=${ADSPOWER_PROFILES}}"
+  if [[ "${GOOGLE_ART:-false}" == "true" ]]; then
+    echo "谷歌出图总开关：开（GOOGLE_ART=true）⇒ 允许走 Gemini（SECOND_PROVIDER=${SECOND_PROVIDER:-none}），封号风险自负"
+  else
+    echo "谷歌出图总开关：关（GOOGLE_ART=false）⇒ 只走 GPT，Gemini 一律不碰（Google 封号严重）"
+  fi
   echo "占用身份：${TSG_LEASE_OWNER}（并行时每个构建只抢自己那台浏览器，抢不到就换下一个号）"
   echo ""
   echo "🔴 中文是烘进图里的艺术字（带发光/渐变/立体阴影），不是 TMP 文本 —— 只能重出一张图。"
@@ -210,15 +216,28 @@ PROV_ARGS="--provider ${PROVIDER:-chatgpt_web}"
 [[ -n "${PROVIDER_TIMEOUT:-}" ]] && PROV_ARGS="${PROV_ARGS} --provider-timeout ${PROVIDER_TIMEOUT}"
 # 🔴 2026-10-26（用户要求）：GPT 额度用尽**不换号**，先在同一台浏览器上换 gemini 接着画，
 #    两条都空了才换号。参考图/提示词沿用本张的（ref_flat 白底黑字 + 本张版面要求）。
-if [[ "${PROVIDER:-chatgpt_web}" == "chatgpt_web" && "${SECOND_PROVIDER:-gemini}" != "none" ]]; then
-  if [[ -f scripts/image/gen_gemini.py && -f scripts/image/gemini_web_driver.mjs ]]; then
-    PROV_ARGS="${PROV_ARGS} --second-provider ${SECOND_PROVIDER:-gemini} --second-timeout ${GEM_TIMEOUT:-300}"
-    echo "第二通道：${SECOND_PROVIDER:-gemini}（GPT 空了 → 同一台浏览器接着画，都空了才换号）"
+# 🔴 2026-11-01 起这段被 GOOGLE_ART 总开关管着：默认关 ⇒ SECOND_EFF 恒为 none，
+#    下面的第二通道整块跳过（Google 封号严重，宁可少一条通道也不拿账号去赌）。
+SECOND_EFF="${SECOND_PROVIDER:-none}"
+if [[ "${GOOGLE_ART:-false}" == "true" ]]; then
+  echo "⚠⚠ 谷歌出图总开关：开（GOOGLE_ART=true）⇒ 允许走 Gemini（SECOND_PROVIDER=${SECOND_EFF}），封号风险自负"
+else
+  if [[ "$SECOND_EFF" != "none" ]]; then
+    echo "🔒 谷歌出图总开关：关（GOOGLE_ART=false）⇒ 忽略 SECOND_PROVIDER=${SECOND_EFF}，本轮不碰 Gemini"
   else
-    echo "⚠ SECOND_PROVIDER=${SECOND_PROVIDER:-gemini}，但 gen_gemini.py / gemini_web_driver.mjs 不在 ⇒ 本轮只有 GPT"
+    echo "🔒 谷歌出图总开关：关（GOOGLE_ART=false）⇒ 只走 GPT，额度空了直接换号"
+  fi
+  SECOND_EFF="none"
+fi
+if [[ "${PROVIDER:-chatgpt_web}" == "chatgpt_web" && "$SECOND_EFF" != "none" ]]; then
+  if [[ -f scripts/image/gen_gemini.py && -f scripts/image/gemini_web_driver.mjs ]]; then
+    PROV_ARGS="${PROV_ARGS} --second-provider ${SECOND_EFF} --second-timeout ${GEM_TIMEOUT:-300}"
+    echo "第二通道：${SECOND_EFF}（GPT 空了 → 同一台浏览器接着画，都空了才换号）"
+  else
+    echo "⚠ SECOND_PROVIDER=${SECOND_EFF}，但 gen_gemini.py / gemini_web_driver.mjs 不在 ⇒ 本轮只有 GPT"
   fi
 elif [[ "${PROVIDER:-chatgpt_web}" == "chatgpt_web" ]]; then
-  echo "第二通道：关闭（SECOND_PROVIDER=none ⇒ GPT 额度空了直接换号）"
+  echo "第二通道：关闭（GOOGLE_ART=${GOOGLE_ART:-false} / SECOND_PROVIDER=${SECOND_PROVIDER:-none} ⇒ GPT 额度空了直接换号）"
 fi
 BUDGET_ARG=""
 [[ -n "${BUDGET:-}" ]] && BUDGET_ARG="--budget ${BUDGET}"

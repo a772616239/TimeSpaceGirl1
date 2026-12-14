@@ -6,7 +6,8 @@
     {"name":"ASSET","type":"string","default":"Assets/ManagedResources/ArtFont_en/EightDayGiftPanelAtlas/cn2-X1_baridenglu_diban_en.png","description":"要换风格的资源（相对工程根）。目标尺寸取该图自身尺寸"},
     {"name":"THEME","type":"choice","choices":["christmas","newyear","halloween","valentine","summer_surf","provence","thanksgiving","cyber","explore"],"default":"christmas","description":"题材/风格主题（含节日与场景题材：explore=探索寻宝）。风格内容全在 scripts/image/theme_presets.json；新增主题时改完预设要把 key 补进本 job 的 choices 再跑 apply-jobs.sh，否则下拉里选不到"},
     {"name":"PROVIDER","type":"choice","choices":["chatgpt_web","manual"],"default":"chatgpt_web","description":"manual=把出好的图给本 job（GEN_IMAGE 或 inbox）；chatgpt_web=用本机 Chrome 登录态驱动 chatgpt.com 出图"},
-    {"name":"SECOND_PROVIDER","type":"choice","choices":["gemini","none"],"default":"gemini","description":"仅 chatgpt_web：GPT 额度用尽后**不换号**，在同一台浏览器上换哪条通道接着画（默认 gemini）。两条通道都画不了才进换号链；none=老行为（GPT 空即换号，白扔这个号的 Gemini 额度）"},
+    {"name":"GOOGLE_ART","type":"bool","default":false,"description":"🔴 谷歌（Gemini / gemini.google.com）出图总开关，**默认关**。Google 封号太狠（2026-10-30 因「46 秒一张、峰值 32 张/小时」被判绕过用量限制直接封号），关掉后本 job 只走 GPT：SECOND_PROVIDER 一律按 none 处理，GPT 额度空了直接换号，绝不再碰 Gemini。只有要临时验证 Gemini 通道时才勾上"},
+    {"name":"SECOND_PROVIDER","type":"choice","choices":["gemini","none"],"default":"none","description":"仅 chatgpt_web 且 GOOGLE_ART=true 时才有意义：GPT 额度用尽后**不换号**，在同一台浏览器上换哪条通道接着画。默认 none（GPT 空即换号）；GOOGLE_ART=false 时这里填 gemini 也会被忽略"},
     {"name":"GEM_TIMEOUT","type":"string","default":"300","description":"gemini 那条单张等图上限（秒）。超时即判这条通道不可用、继续换号"},
     {"name":"GEN_PACE","type":"boolean","default":true,"description":"出图节奏闸门（scripts/image/gen_pace.py）。开着=按账号限速（最小间隔/小时上限/日上限），2026-10-30 Google 账号因「46 秒一张、峰值 32 张/小时」被封之后加的。只在人工验证时关"},
     {"name":"GEN_MIN_GAP","type":"string","default":"180","description":"同一个 Gemini/Google 账号两张图之间至少隔多少秒（带 ±30% 抖动）。默认 180，比被封前的 46 秒慢 4 倍。改小之前先想想账号"},
@@ -101,8 +102,15 @@ mkdir -p "$TS_RUN_DIR/logs" "$TS_RUN_DIR/artifacts"
   echo "工程：$PROJ @ $(git rev-parse --short HEAD 2>/dev/null)"
   echo "资源：$ART_ASSET"
   echo "主题：$ART_THEME   provider：$PROVIDER   构图：$ART_COMP   pose：${POSE:-随机}   去水印：${WATERMARK:-auto}"
-  echo "出图顺序：GPT（chatgpt.com）→ 额度用尽 → 同一台浏览器换 ${SECOND_PROVIDER:-gemini} → 两条都空才换号"
-  echo "           （第二通道参考图 = 本张喂给 GPT 的那张，超长条时同样是裁出的英雄带；关掉用 SECOND_PROVIDER=none）"
+  if [[ "${GOOGLE_ART:-false}" == "true" ]]; then
+    echo "出图顺序：GPT（chatgpt.com）→ 额度用尽 → 同一台浏览器换 ${SECOND_PROVIDER:-none} → 两条都空才换号"
+    echo "           （第二通道参考图 = 本张喂给 GPT 的那张，超长条时同样是裁出的英雄带；关掉用 SECOND_PROVIDER=none）"
+    echo "           ⚠ 谷歌出图总开关 GOOGLE_ART=true：Gemini 通道已放行，封号风险自负"
+  else
+    echo "出图顺序：GPT（chatgpt.com）→ 额度用尽 → **直接换号**（谷歌出图总开关 GOOGLE_ART=false）"
+    echo "           🔒 本轮不碰 Gemini / gemini.google.com：Google 封号严重，默认禁用；"
+    echo "              要临时验 Gemini 才勾 GOOGLE_ART（勾了才看 SECOND_PROVIDER）"
+  fi
   echo "工作目录：$ART_WDIR"
   echo "写回资源：$WRITE_BACK   备份根：${BACKUP_ROOT:-$PROJ/ResBackpack/备份}"
   echo ""
@@ -209,6 +217,22 @@ echo "额度封锁：站点给了恢复时刻就按它，否则 ${TSG_QUOTA_FALL
 ART_CROP=0
 if [[ "${HERO_BAND:-}" =~ ^[0-9]+$ ]]; then ART_CROP="$HERO_BAND"; fi
 
+# ── 谷歌（Gemini）出图总开关 ─────────────────────────────────────────────────
+# 🔴 2026-11-01（用户要求）：Google 封号太狠，默认**不许**碰 gemini.google.com。
+#    关掉时 SECOND_PROVIDER 一律按 none 处理 —— GPT 额度空了直接进换号链，
+#    不再「先换通道再换号」。要临时验证 Gemini 才勾 GOOGLE_ART。
+SECOND_EFF="${SECOND_PROVIDER:-none}"
+if [[ "${GOOGLE_ART:-false}" == "true" ]]; then
+  echo "⚠⚠ 谷歌出图总开关：开（GOOGLE_ART=true）⇒ 允许走 Gemini（SECOND_PROVIDER=${SECOND_EFF}），封号风险自负"
+else
+  if [[ "$SECOND_EFF" != "none" ]]; then
+    echo "🔒 谷歌出图总开关：关（GOOGLE_ART=false）⇒ 忽略 SECOND_PROVIDER=${SECOND_EFF}，本轮不碰 Gemini"
+  else
+    echo "🔒 谷歌出图总开关：关（GOOGLE_ART=false）⇒ 只走 GPT，额度空了直接换号"
+  fi
+  SECOND_EFF="none"
+fi
+
 if [[ "$PROVIDER" == "chatgpt_web" ]]; then
   # CDP_PORT 有值 ⇒ 接外部已登录浏览器（只连不断），不复制本机 profile
   CDP_ARGS=""
@@ -241,18 +265,20 @@ if [[ "$PROVIDER" == "chatgpt_web" ]]; then
   #    端口）上换 gemini 接着画，两条通道都画不了才算这个号用完、才进换号链。
   #    Gemini 的额度按 Google 账号算，通常比 ChatGPT 那份大得多；不接这一步等于白扔。
   #    参考图沿用本张喂给 GPT 的那张（超长条时同样是裁出的英雄带），i2i 锁构图。
+  # 🔴 2026-11-01 起这条被 GOOGLE_ART 总开关管着：默认关 = 上面 SECOND_EFF 已是 none，
+  #    这段整块跳过（Google 封号严重，宁可少一条通道也不拿账号去赌）。
   SECOND_ARGS=""
-  if [[ "$PROVIDER" == "chatgpt_web" && "${SECOND_PROVIDER:-gemini}" != "none" ]]; then
+  if [[ "$PROVIDER" == "chatgpt_web" && "$SECOND_EFF" != "none" ]]; then
     if [[ -f scripts/image/gen_gemini.py && -f scripts/image/gemini_web_driver.mjs ]]; then
-      SECOND_ARGS="--second-provider ${SECOND_PROVIDER:-gemini} --second-timeout ${GEM_TIMEOUT:-300}"
-      echo "第二通道：${SECOND_PROVIDER:-gemini}（GPT 空了 → 同一台浏览器接着画，参考图沿用本张）"
+      SECOND_ARGS="--second-provider ${SECOND_EFF} --second-timeout ${GEM_TIMEOUT:-300}"
+      echo "第二通道：${SECOND_EFF}（GPT 空了 → 同一台浏览器接着画，参考图沿用本张）"
     else
-      echo "⚠ SECOND_PROVIDER=${SECOND_PROVIDER:-gemini}，但 scripts/image/gen_gemini.py 或 gemini_web_driver.mjs 不在 ⇒ 本轮只有 GPT（空了直接换号）"
+      echo "⚠ SECOND_PROVIDER=${SECOND_EFF}，但 scripts/image/gen_gemini.py 或 gemini_web_driver.mjs 不在 ⇒ 本轮只有 GPT（空了直接换号）"
     fi
   elif [[ "$PROVIDER" == "chatgpt_web" ]]; then
-    echo "第二通道：关闭（SECOND_PROVIDER=none ⇒ GPT 额度空了直接换号）"
+    echo "第二通道：关闭（GOOGLE_ART=${GOOGLE_ART:-false} / SECOND_PROVIDER=${SECOND_PROVIDER:-none} ⇒ GPT 额度空了直接换号）"
   fi
-  "$BASH" .jenkins/lib/run_stage.sh --name "chatgpt.com 出图（GPT → 同浏览器 ${SECOND_PROVIDER:-gemini}）" \
+  "$BASH" .jenkins/lib/run_stage.sh --name "chatgpt.com 出图（GPT → 同浏览器 ${SECOND_EFF}）" \
     --group "美术资源链" --slug art-gen-web --timeout 2400 --warn-ok \
     -- "$PY" scripts/image/gen_chatgpt_web.py \
          --image "$ART_WDIR/src/source.png" \

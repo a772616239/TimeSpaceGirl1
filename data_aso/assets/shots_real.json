@@ -1,0 +1,90 @@
+{
+  "_readme": "实机竖版截图清单。crop_top/crop_bottom 是归一化比例，底部一律切到「回合数条」为止——再往下就是世界聊天（中文 UGC，不能上商店页）。文案红线：9 格 5 席，禁止出现 7x7；禁止写角色总数（84/90 两个数在库内不一致，先不写）。",
+  "_why_not_reuse_shots_json": "assets/shots.json 是拼装式（横版 1024x520，两侧 AI 重绘角色 + 中间小实机框）的源，图注里本来就写着 7x7，整套口径作废，不要复用它的 captions。",
+  "shots": [
+    {
+      "slug": "01_grid",
+      "src": "时空美少女物料/c9588e7f-a0d4-4184-b144-02a5ab9bc89b.png",
+      "crop_top": 0.0,
+      "crop_bottom": 0.62,
+      "sharpen": 1.4,
+      "kickers": {
+        "en-US": "Tactical grid",
+        "pt-BR": "Grade tática",
+        "zh-CN": "战术网格",
+        "zh-TW": "戰術網格",
+        "ja-JP": "戦術グリッド"
+      },
+      "captions": {
+        "en-US": "9 squares. 5 fighters. One mistake ends the run.",
+        "pt-BR": "9 casas. 5 heróis. Um erro encerra a run.",
+        "zh-CN": "九格五席，错一格就团灭。",
+        "zh-TW": "九格五席，錯一格就團滅。",
+        "ja-JP": "9マス5枠。配置ミスで全滅する。"
+      },
+      "footer": {
+        "en-US": "Starhost",
+        "pt-BR": "Starhost",
+        "zh-CN": "群星列阵",
+        "zh-TW": "群星列陣",
+        "ja-JP": "群星の陣"
+      }
+    },
+    {
+      "slug": "02_boss",
+      "src": "时空美少女物料/MuMu20240719160634.png",
+      "crop_top": 0.0,
+      "crop_bottom": 0.688,
+      "sharpen": 1.25,
+      "kickers": {
+        "en-US": "Boss battles",
+        "pt-BR": "Chefes",
+        "zh-CN": "BOSS 战",
+        "zh-TW": "BOSS 戰",
+        "ja-JP": "ボス戦"
+      },
+      "captions": {
+        "en-US": "Read the pattern before you push.",
+        "pt-BR": "Leia o padrão antes de avançar.",
+        "zh-CN": "先读招式，再推线。",
+        "zh-TW": "先讀招式，再推線。",
+        "ja-JP": "手を読んでから押し込め。"
+      },
+      "footer": {
+        "en-US": "Starhost",
+        "pt-BR": "Starhost",
+        "zh-CN": "群星列阵",
+        "zh-TW": "群星列陣",
+        "ja-JP": "群星の陣"
+      }
+    },
+    {
+      "slug": "03_rows",
+      "src": "时空美少女物料/39a68891-fc16-4d98-a91c-61f50223d65c.png",
+      "crop_top": 0.0,
+      "crop_bottom": 0.62,
+      "sharpen": 1.4,
+      "kickers": {
+        "en-US": "Front & back row",
+        "pt-BR": "Linhas",
+        "zh-CN": "前后排",
+        "zh-TW": "前後排",
+        "ja-JP": "前衛と後衛"
+      },
+      "captions": {
+        "en-US": "Skill coverage decides the fight.",
+        "pt-BR": "O alcance das habilidades decide a luta.",
+        "zh-CN": "技能覆盖范围决定胜负。",
+        "zh-TW": "技能覆蓋範圍決定勝負。",
+        "ja-JP": "スキル範囲が勝敗を決める。"
+      },
+      "footer": {
+        "en-US": "Starhost",
+        "pt-BR": "Starhost",
+        "zh-CN": "群星列阵",
+        "zh-TW": "群星列陣",
+        "ja-JP": "群星の陣"
+      }
+    }
+  ]
+}

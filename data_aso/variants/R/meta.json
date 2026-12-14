@@ -1,0 +1,18 @@
+{
+  "variant": "R",
+  "baseline": "live 2026-11-13",
+  "created": "2026-11-16",
+  "element": "locale",
+  "hypothesis": "现有 ficha 只有 en/ja/zh 四个 locale，巴西/葡萄牙用户看到的是默认 en-US。新增 pt-BR 列表页可吃 pt 搜索词（rpg de cartas / idle / afk）并在该语言面拿到品牌词排名；这一步不指望提升发现量（本包品类词命中恒为 0，无安装信号），而是补一个目前完全不存在的语言面。",
+  "changes": [
+    "新增 pt-BR listing：title / shortDescription / fullDescription",
+    "其余四个 locale 一个字不动（发布走 --locales pt-BR，避免连带覆盖）"
+  ],
+  "risk": "游戏内语言表（Language.xlsx）只有 Chinese/English/Japanese 三列 ⇒ pt-BR 用户装上后界面是英文。文案里已明写「Interface disponível em inglês, chinês e japonês」避免误解，但这仍是转化与留存的折损；真正的解法是游戏内 pt 化之后再上 ficha。",
+  "facts_checked": [
+    "9 格 5 席（FormationConfig.pos 到 9 / 5 席），未出现 7x7",
+    "未写角色总数（库内 84 与 90 两个口径不一致，先不落数）",
+    "未写具体人名（Language.xlsx 无 pt 列，人名无法按红线核对）",
+    "未写「零付费墙」「100+」「7x7 战棋」等已作废口径"
+  ]
+}

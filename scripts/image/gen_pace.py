@@ -58,6 +58,9 @@ STATE = Path(os.environ.get("TSG_PACE_STATE")
              or (ROOT / "_output/art_restyle/gen_pace.json"))
 EVENTS = Path(os.environ.get("TSG_PACE_EVENTS") or (STATE.parent / "gen_pace_events.jsonl"))
 GEN_GEMINI = HERE / "gen_gemini.py"
+# 🔴 2026-11-04：心跳必须发到**这个号所属的那条通道**上。
+#    以前这里只有 GEN_GEMINI，于是 chatgpt 账号的心跳也戳 Gemini 页面（见 _ping_once）。
+GEN_CHATGPT = HERE / "gen_chatgpt_web.py"
 
 RC_OK, RC_ERR, RC_WAIT = 0, 1, 75
 
@@ -304,7 +307,7 @@ def _mark_paced_out(key: str, cfg: dict, wait: float, reason: str) -> None:
         return
     # 🔴 账本 key 是「provider:账号」，例如 gemini:adspower:ktmrjhu ——
     #    先剥掉 provider 那一层，台账才认得出 kind=adspower / ident=ktmrjhu。
-    rest = key.split(":", 1)[1] if ":" in key else ""
+    rest = _account_of(key)
     if ":" not in rest:
         return                                                 # 只有端口、没有账号标识：无从记
     kind, ident = rest.split(":", 1)
@@ -316,16 +319,31 @@ def _mark_paced_out(key: str, cfg: dict, wait: float, reason: str) -> None:
         log(f"⚠ 标台账失败（{e}）")
 
 
-def _mark_banned(key: str) -> None:
-    """号被 Google 停用 ⇒ 在额度台账里封 7 天，换号链自然跳过它。
+def _account_of(key: str) -> str:
+    """从账本 key 里剥出账号标识（去掉 session/ 与 provider 两层）。
 
-    🔴 和「没登录 Google」必须分开：没登录只是这台浏览器上没登（GPT 还能用），
-       停用是号没了（这台浏览器上的两条通道都废了）。
+    key 有三种形态，别再靠 `split(":", 1)` 猜：
+      gemini:adspower:ktmrjhu            ← gate()
+      session:gemini:chrome:Profile 5    ← 心跳（2026-11-04 起带 provider 层）
+      session:chrome:Profile 5           ← 心跳（历史老键，可能还留在 state 里）
+    """
+    rest = key.split(":", 1)[1] if ":" in key else ""
+    head, _, tail = rest.partition(":")
+    if head in DEFAULTS and tail:          # 第二层是 provider ⇒ 真正的账号在后面
+        rest = tail
+    return rest
+
+
+def _mark_banned(key: str) -> None:
+    """号被停用 ⇒ 在额度台账里封 7 天，换号链自然跳过它。
+
+    🔴 和「没登录」必须分开：没登录只是这台浏览器上没登（另一条通道还能用），
+       停用是号没了（这台浏览器上的所有通道都废了）。
     """
     pl = _ledger()
     if pl is None:
         return
-    rest = key.split(":", 1)[1] if ":" in key else ""
+    rest = _account_of(key)
     if ":" not in rest:
         return
     kind, ident = rest.split(":", 1)
@@ -388,10 +406,36 @@ def gate(provider: str = "gemini", account: str = "", *, max_wait: int | None = 
 
 
 # ──────────────────────────────────────────────────────────── ② 保活心跳
-def _ping_once(port: int, timeout: int) -> tuple[int, dict]:
-    """在 port 的浏览器里发一条纯文本请求（走 gen_gemini.py --text-ping）。"""
+def _ping_provider(provider: str = "") -> str:
+    """账号标识里没有 provider，只能由调用方显式给；缺省按 gemini（老行为）。"""
+    p = str(provider or "").strip().lower()
+    return p if p in DEFAULTS else "gemini"
+
+
+def _ping_cmd(provider: str, port: int, prompt: Path, out: Path, timeout: int) -> list[str] | None:
+    """按 provider 拼心跳命令。🔴 这里以前写死了 gen_gemini.py —— 见 _ping_once 的注释。"""
+    if provider == "chatgpt":
+        if not GEN_CHATGPT.is_file():
+            return None
+        # gen_chatgpt_web.py 没有 --no-pace/--account（它自己不做节奏闸），别硬塞
+        return [sys.executable, str(GEN_CHATGPT), "--text-ping", "--port", str(port),
+                "--prompt-file", str(prompt), "--out", str(out), "--timeout", str(timeout)]
     if not GEN_GEMINI.is_file():
-        return RC_ERR, {"error": "gen_gemini.py 不存在"}
+        return None
+    return [sys.executable, str(GEN_GEMINI), "--text-ping", "--port", str(port),
+            "--prompt-file", str(prompt), "--out", str(out), "--timeout", str(timeout),
+            "--no-pace"]
+
+
+def _ping_once(port: int, timeout: int, provider: str = "gemini") -> tuple[int, dict]:
+    """在 port 的浏览器里发一条纯文本请求，走**这个 provider 自己**的驱动。
+
+    🔴 2026-11-04 用户报障：GPT 任务的心跳被打到了 Gemini。
+       根因只有一处 —— 这个函数以前硬编码 `GEN_GEMINI`，完全不看调用方是谁。
+       后果双向：GPT 的会话没被养到（心跳白发），Google 那边平白多收一次请求
+       （2026-10-30 刚因为节奏被判「绕过用量限制」封过号，这种白送不能留）。
+    """
+    provider = _ping_provider(provider)
     tmpdir = Path(tempfile.mkdtemp(prefix="gen_ping_"))
     out = tmpdir / "ping.json"
     prompt = tmpdir / "ping.txt"
@@ -399,9 +443,10 @@ def _ping_once(port: int, timeout: int) -> tuple[int, dict]:
     env = dict(os.environ)
     env["NO_PROXY"] = "127.0.0.1,localhost"
     env["no_proxy"] = "127.0.0.1,localhost"
-    cmd = [sys.executable, str(GEN_GEMINI), "--text-ping", "--port", str(port),
-           "--prompt-file", str(prompt), "--out", str(out), "--timeout", str(timeout),
-           "--no-pace"]
+    cmd = _ping_cmd(provider, port, prompt, out, timeout)
+    if not cmd:
+        script = "gen_chatgpt_web.py" if provider == "chatgpt" else "gen_gemini.py"
+        return RC_ERR, {"error": f"{script} 不存在"}
     try:
         p = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout + 90, env=env)
     except subprocess.TimeoutExpired:
@@ -418,12 +463,16 @@ def _ping_once(port: int, timeout: int) -> tuple[int, dict]:
     return (RC_OK if p.returncode == 0 else p.returncode), detail
 
 
-def heartbeat_due(port: int, account: str = "", *, force: bool = False) -> tuple[bool, str]:
+def heartbeat_due(port: int, account: str = "", *, force: bool = False,
+                  provider: str = "gemini") -> tuple[bool, str]:
     """现在该不该戳一下？→ (该, 原因)。只读，不改账。"""
     hb = heartbeat_config()
     if hb["disabled"]:
         return False, "心跳已关闭（TSG_HB_OFF）"
-    key = _key("session", account or f"port:{port}")
+    provider = _ping_provider(provider)
+    # key 带 provider：同一个浏览器可能同时挂着 GPT 和 Gemini 两个号，
+    # 各养各的会话 —— 共用一个 key 会让 Gemini 的戳压掉 GPT 的戳（反之亦然）。
+    key = _key("session", f"{provider}:{account or f'port:{port}'}")
     with locked():
         d = load()
         e = _normalize(_entry(d, key), time.time(), {**DEFAULTS["gemini"], "max_per_day": 0,
@@ -431,9 +480,9 @@ def heartbeat_due(port: int, account: str = "", *, force: bool = False) -> tuple
         if force:
             return True, "强制"
         if e.get("banned"):
-            return False, f"这个号已被 Google 停用（{e.get('banned_at') or '?'}）—— 换号"
-        if e.get("no_google"):
-            return False, "这台浏览器没登录 Google（已跳过 24h）"
+            return False, f"这个号已被停用（{e.get('banned_at') or '?'}）—— 换号"
+        if e.get("no_login") or e.get("no_google"):
+            return False, "这台浏览器没登录（已跳过 24h）"
         if int(e.get("ping_day") or 0) >= hb["max_per_day"]:
             return False, f"今天心跳已达上限 {hb['max_per_day']} 次"
         last = float(e.get("last_ping_at") or 0)
@@ -447,22 +496,26 @@ def heartbeat_due(port: int, account: str = "", *, force: bool = False) -> tuple
 
 
 def maybe_heartbeat(port: int | None, account: str = "", *, force: bool = False,
-                    logf=log) -> dict:
+                    provider: str = "gemini", logf=log) -> dict:
     """到点就在这个浏览器里发一条纯文本请求。**永不抛异常、永不阻断出图。**
+
+    provider 决定这条心跳走哪个驱动（gen_gemini.py / gen_chatgpt_web.py）——
+    必须由调用方显式传入，账号标识（chrome: / adspower: / cdp:）里没有这个信息。
 
     返回 {"did": bool, "rc": int, "reason": str}
     """
     if not port:
         return {"did": False, "rc": RC_OK, "reason": "没有可用的 CDP 端口"}
+    provider = _ping_provider(provider)
     try:
-        due, why = heartbeat_due(port, account=account, force=force)
+        due, why = heartbeat_due(port, account=account, force=force, provider=provider)
     except Exception as e:                                    # noqa: BLE001
         logf(f"⚠ 心跳判定失败（{e}），跳过")
         return {"did": False, "rc": RC_ERR, "reason": f"判定失败：{e}"}
     if not due:
         return {"did": False, "rc": RC_OK, "reason": why}
     hb = heartbeat_config()
-    key = _key("session", account or f"port:{port}")
+    key = _key("session", f"{provider}:{account or f'port:{port}'}")
     # 抢占：同一时刻只允许一个进程戳（并行构建会同时到点）
     with locked():
         d = load()
@@ -475,8 +528,8 @@ def maybe_heartbeat(port: int | None, account: str = "", *, force: bool = False,
         e["ping_claim"] = {"at": time.time(), "owner": os.environ.get("TSG_LEASE_OWNER")
                            or f"pid{os.getpid()}", "port": int(port)}
         save(d)
-    logf(f"心跳：{key}（端口 {port}）—— {why}")
-    rc, detail = _ping_once(int(port), hb["timeout"])
+    logf(f"心跳：{key}（端口 {port}，通道 {provider}）—— {why}")
+    rc, detail = _ping_once(int(port), hb["timeout"], provider=provider)
     with locked():
         d = load()
         e = _normalize(_entry(d, key), time.time(), {**DEFAULTS["gemini"], "max_per_day": 0,
@@ -488,28 +541,32 @@ def maybe_heartbeat(port: int | None, account: str = "", *, force: bool = False,
         if rc == RC_OK:
             e["last_ping_at"] = time.time()
             e["ping_ok"] = int(e.get("ping_ok") or 0) + 1
+            e.pop("no_login", None)
             e.pop("no_google", None)
         elif rc == 3:
             if str(detail.get("reason") or "") == "account-restricted":
-                # 号被 Google 停用：不是「没登录」，不能只是不戳 —— 得把号挑出来。
+                # 号被停用：不是「没登录」，不能只是不戳 —— 得把号挑出来。
                 e["banned"] = True
                 e["banned_at"] = _iso(time.time())
-                logf("🔴 心跳：这个 Google 号已被停用（落在 restrictions 页）"
-                     f" —— 7 天内别再试这台，换号")
+                logf("🔴 心跳：这个号已被停用（落在 restrictions 页）—— 7 天内别再试这台，换号")
                 _mark_banned(key)
             else:
-                # 这台没登录 Google（或登录态掉了）。不封号，只是别再戳它 ——
-                # 免得每次都要多等 2 分钟。GPT 那条通道照样能用。
-                e["no_google"] = True
-                e["no_google_day"] = time.strftime("%Y-%m-%d")
-                logf("心跳：这台浏览器没有可用的 Google 登录态 → 24h 内不再戳它（不影响 GPT 出图）")
+                # 这台没登录（或登录态掉了）。不封号，只是别再戳它 ——
+                # 免得每次都要多等 2 分钟。另一条通道照样能用。
+                e["no_login"] = True
+                e["no_login_provider"] = provider
+                # 老字段名保留：历史 state 与 render() 都按 no_google 认，别让统计断掉
+                if provider == "gemini":
+                    e["no_google"] = True
+                    e["no_google_day"] = time.strftime("%Y-%m-%d")
+                logf(f"心跳：这台浏览器没有可用的 {provider} 登录态 → 24h 内不再戳它")
         elif rc == 4:
-            logf("心跳：Gemini 返回额度/频率受限 —— 说明账号还在、只是被限了，别急着换号")
+            logf(f"心跳：{provider} 返回额度/频率受限 —— 说明账号还在、只是被限了，别急着换号")
         else:
-            logf(f"心跳失败 rc={rc}：{(detail.get('message') or '')[:150]}")
+            logf(f"心跳失败 rc={rc}：{(detail.get('message') or detail.get('error') or '')[:150]}")
         save(d)
     note_event({"action": "heartbeat", "key": key, "rc": rc, "why": why,
-                "port": int(port)})
+                "port": int(port), "provider": provider})
     return {"did": True, "rc": rc, "reason": why}
 
 
@@ -540,8 +597,11 @@ def render() -> str:
         lines += ["", "保活心跳（%d 分钟一次）:" % heartbeat_config()["minutes"]]
         for k, v in sorted(pings):
             tag = ""
+            prov = v.get("no_login_provider") or ""
             if v.get("banned"):
-                tag = "🔴 已被 Google 停用，换号"
+                tag = "🔴 已被停用，换号"
+            elif v.get("no_login"):
+                tag = f"（无 {prov or '账号'} 登录，已停）"
             elif v.get("no_google"):
                 tag = "（无 Google 登录，已停）"
             lines.append("  %-26s 上次 %-20s rc=%s%s" % (
@@ -565,6 +625,8 @@ def main(argv: list[str] | None = None) -> int:
     h = sub.add_parser("heartbeat", help="到点就在这个端口发一条纯文本请求")
     h.add_argument("--port", type=int, required=True)
     h.add_argument("--account", default="")
+    h.add_argument("--provider", default="gemini", choices=sorted(DEFAULTS),
+                   help="这条心跳走哪条通道（决定用 gen_gemini.py 还是 gen_chatgpt_web.py）")
     h.add_argument("--force", action="store_true")
 
     r = sub.add_parser("reset", help="清限速账（不动额度台账）")
@@ -578,7 +640,7 @@ def main(argv: list[str] | None = None) -> int:
     if a.cmd == "gate":
         return gate(a.provider, a.account, max_wait=a.max_wait)
     if a.cmd == "heartbeat":
-        res = maybe_heartbeat(a.port, a.account, force=a.force)
+        res = maybe_heartbeat(a.port, a.account, force=a.force, provider=a.provider)
         return RC_OK if res["rc"] in (RC_OK, 3, 4) else RC_ERR
     if a.cmd == "reset":
         with locked():
@@ -586,6 +648,10 @@ def main(argv: list[str] | None = None) -> int:
             if a.account:
                 d["accounts"].pop(_key("gemini", a.account), None)
                 d["accounts"].pop(_key("chatgpt", a.account), None)
+                for prov in ("gemini", "chatgpt"):
+                    d["accounts"].pop(_key("session", f"{prov}:{a.account}"), None)
+                # 老键名（无 provider 前缀）也顺手清掉，免得遗留项一直挂在 status 里
+                d["accounts"].pop(_key("session", a.account), None)
             elif a.all:
                 d["accounts"] = {}
             save(d)

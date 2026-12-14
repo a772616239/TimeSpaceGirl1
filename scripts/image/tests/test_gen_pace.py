@@ -165,9 +165,11 @@ def case_heartbeat() -> None:
     check(due, f"本轮第一次就该戳（{why}）")
 
     calls: list[int] = []
+    provs: list[str] = []
 
-    def fake_ping(p, timeout):
+    def fake_ping(p, timeout, provider="gemini"):
         calls.append(p)
+        provs.append(provider)
         return 0, {"reply": "好的"}
 
     gp._ping_once = fake_ping
@@ -181,7 +183,7 @@ def case_heartbeat() -> None:
 
     # 把上次心跳推到 41 分钟前 → 又该戳了
     st = gp.load()
-    st["accounts"]["session:adspower:hb1"]["last_ping_at"] = time.time() - 41 * 60
+    st["accounts"]["session:gemini:adspower:hb1"]["last_ping_at"] = time.time() - 41 * 60
     gp.STATE.write_text(json.dumps(st, ensure_ascii=False), encoding="utf-8")
     due2, why2 = gp.heartbeat_due(port, account="adspower:hb1")
     check(due2, f"41 分钟后又到点（{why2}）")
@@ -192,7 +194,7 @@ def case_heartbeat() -> None:
     seen = set()
     for _ in range(40):
         st = gp.load()
-        e = st["accounts"].setdefault("session:adspower:j1", {})
+        e = st["accounts"].setdefault("session:gemini:adspower:j1", {})
         e["last_ping_at"] = time.time() - 40 * 60
         gp.STATE.write_text(json.dumps(st, ensure_ascii=False), encoding="utf-8")
         _due, why = gp.heartbeat_due(port, account="adspower:j1")
@@ -200,7 +202,7 @@ def case_heartbeat() -> None:
     check(len(seen) > 1, f"心跳间隔有抖动，不是准点节拍（抽到 {len(seen)} 种阈值）")
 
     # 没登录 Google 的浏览器：一次失败就别再戳，别把 GPT 出图拖成每张多等 2 分钟
-    def ping_login_fail(p, timeout):
+    def ping_login_fail(p, timeout, provider="gemini"):
         calls.append(p)
         return 3, {"message": "需要登录"}
 
@@ -208,13 +210,13 @@ def case_heartbeat() -> None:
     r3 = gp.maybe_heartbeat(port, account="adspower:hb2", logf=quiet)
     check(r3["did"] and r3["rc"] == 3, f"登录态没了会如实上报（{r3}）")
     r4 = gp.maybe_heartbeat(port, account="adspower:hb2", logf=quiet)
-    check(not r4["did"] and "Google" in r4["reason"], f"之后不再戳这台（{r4['reason']}）")
+    check(not r4["did"] and "没登录" in r4["reason"], f"之后不再戳这台（{r4['reason']}）")
 
     # 号被停用（restrictions 页）：不是「没登录」，要记进台账封 7 天，换号链自然跳过
     fake = FakeLedger()
     gp._ledger = lambda: fake
 
-    def ping_restricted(p, timeout):
+    def ping_restricted(p, timeout, provider="gemini"):
         return 3, {"reason": "account-restricted", "message": "账号已被停用",
                    "url": "https://myaccount.google.com/restrictions/280"}
 
@@ -235,10 +237,71 @@ def case_heartbeat() -> None:
     gp._ping_once = fake_ping
     gp.maybe_heartbeat(port, account="adspower:hb3", logf=quiet)
     st = gp.load()
-    st["accounts"]["session:adspower:hb3"]["last_ping_at"] = time.time() - 3 * 3600
+    st["accounts"]["session:gemini:adspower:hb3"]["last_ping_at"] = time.time() - 3 * 3600
     gp.STATE.write_text(json.dumps(st, ensure_ascii=False), encoding="utf-8")
     due3, why3 = gp.heartbeat_due(port, account="adspower:hb3")
     check(not due3, f"撞日上限后即使到点也不戳（{why3}）")
+
+
+def case_ping_provider() -> None:
+    """🔴 2026-11-04 用户报障回归：GPT 任务的心跳被打到了 Gemini。
+
+    根因是 _ping_once 写死了 gen_gemini.py，完全不看调用方是谁的账号。
+    这里锁死三件事：① 命令按 provider 选脚本；② 两条通道各记各的账（不互相压掉）；
+    ③ 老的无 provider key 还能被 _account_of 正确剥出账号。
+    """
+    print("\n[心跳通道：provider 决定走哪个驱动]")
+    reset(TSG_HB_JITTER="0")
+
+    real_gc, real_gg = gp.GEN_CHATGPT, gp.GEN_GEMINI
+    fake_dir = TMP / "fake_scripts"
+    fake_dir.mkdir(parents=True, exist_ok=True)
+    gp.GEN_CHATGPT = fake_dir / "gen_chatgpt_web.py"
+    gp.GEN_GEMINI = fake_dir / "gen_gemini.py"
+    for f in (gp.GEN_CHATGPT, gp.GEN_GEMINI):
+        f.write_text("", encoding="utf-8")
+
+    cmd_c = gp._ping_cmd("chatgpt", 1234, Path("/tmp/p.txt"), Path("/tmp/o.json"), 30)
+    cmd_g = gp._ping_cmd("gemini", 1234, Path("/tmp/p.txt"), Path("/tmp/o.json"), 30)
+    check(cmd_c and str(gp.GEN_CHATGPT) in " ".join(cmd_c),
+          "chatgpt 通道调 gen_chatgpt_web.py")
+    check(cmd_g and str(gp.GEN_GEMINI) in " ".join(cmd_g),
+          "gemini 通道仍调 gen_gemini.py")
+    check(cmd_c and "--no-pace" not in cmd_c,
+          "chatgpt 那条不加 --no-pace（该脚本没有这个参数）")
+    check(cmd_g and "--no-pace" in cmd_g, "gemini 那条照旧带 --no-pace")
+    check(gp._ping_provider("") == "gemini" and gp._ping_provider("wat") == "gemini",
+          "没传/传错 provider 时退回 gemini（老行为）")
+
+    # 两条通道各记各的账：同一个浏览器、同一个账号，不能互相压掉心跳
+    seen: list[tuple[str, str]] = []
+
+    def fake_ping(p, timeout, provider="gemini"):
+        seen.append((provider, str(p)))
+        return 0, {"reply": "好"}
+
+    gp._ping_once = fake_ping
+    port = 57751
+    r_c = gp.maybe_heartbeat(port, account="chrome:Profile 5", provider="chatgpt", logf=quiet)
+    r_g = gp.maybe_heartbeat(port, account="chrome:Profile 5", provider="gemini", logf=quiet)
+    check(r_c["did"] and r_g["did"], f"两个通道各戳了一次（{r_c['rc']} / {r_g['rc']}）")
+    check([p for p, _ in seen] == ["chatgpt", "gemini"],
+          f"provider 一路透传到 _ping_once（{seen}）")
+    keys = set(gp.load()["accounts"])
+    check("session:chatgpt:chrome:Profile 5" in keys, f"chatgpt 记在自己的 key 上（{sorted(keys)}）")
+    check("session:gemini:chrome:Profile 5" in keys, "gemini 也记在自己的 key 上")
+    due_c, _ = gp.heartbeat_due(port, account="chrome:Profile 5", provider="chatgpt")
+    check(not due_c, "刚戳过的 chatgpt 不再重复戳")
+
+    # 老的无 provider key（历史 state）也要能剥出账号，否则台账会静默丢记录
+    check(gp._account_of("session:chrome:Profile 5") == "chrome:Profile 5",
+          "老 key 形态仍能剥出账号")
+    check(gp._account_of("session:chatgpt:adspower:ktmrjhu") == "adspower:ktmrjhu",
+          "新 key 形态剥掉 provider 层")
+    check(gp._account_of("gemini:adspower:ktmrjhu") == "adspower:ktmrjhu",
+          "gate() 的 key 形态不受影响")
+
+    gp.GEN_CHATGPT, gp.GEN_GEMINI = real_gc, real_gg
 
 
 def case_off_switch() -> None:
@@ -267,6 +330,7 @@ def main() -> int:
     case_break()
     case_parallel()
     case_heartbeat()
+    case_ping_provider()
     case_off_switch()
     print()
     if FAILS:

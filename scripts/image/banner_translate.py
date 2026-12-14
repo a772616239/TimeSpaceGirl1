@@ -2451,10 +2451,12 @@ def _add_provider_args(p: argparse.ArgumentParser) -> None:
     p.add_argument("--no-auto-fallback", action="store_true", help="额度用尽不自动换号")
     # 🔴 2026-10-26（用户要求）：GPT 额度用尽**先别换号** —— 在同一台浏览器上换 gemini 接着画，
     #    两条都画不了才换号（换号链仍在 gen_chatgpt_web.py 里，这里只转达开关）。
-    #    默认开：库里 gen_chatgpt_web.py 的默认值也是 gemini，两处口径一致，不会「谁忘了传就没链」。
-    p.add_argument("--second-provider", default=os.environ.get("SECOND_PROVIDER", "gemini"),
-                   help="第二出图通道（gemini，默认开）。GPT 额度用尽后在同一台浏览器上接着画，"
-                        "都画不了才换号；none=关闭（GPT 空即换号）")
+    # 🔴 2026-11-01（用户要求，反转默认）：Google 封号太狠，第二通道默认**关**；
+    #    要开必须显式 --second-provider gemini（job 侧开关是 GOOGLE_ART）。
+    #    口径与 gen_chatgpt_web.py 保持一致，两处都默认 none。
+    p.add_argument("--second-provider", default=os.environ.get("SECOND_PROVIDER", "none"),
+                   help="第二出图通道（gemini，**默认关**）。GPT 额度用尽后在同一台浏览器上接着画，"
+                        "都画不了才换号；none=关闭（默认：GPT 空即换号，不碰 Google 账号）")
     p.add_argument("--second-timeout", type=int, default=int(os.environ.get("GEM_TIMEOUT", "300")),
                    help="第二通道单张等图上限（秒）")
 

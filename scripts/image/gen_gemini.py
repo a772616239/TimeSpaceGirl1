@@ -386,7 +386,7 @@ def main() -> int:
         if str(HERE) not in sys.path:
             sys.path.insert(0, str(HERE))
         import gen_pace as gp
-        gp.maybe_heartbeat(ports[0], account=account, logf=log)
+        gp.maybe_heartbeat(ports[0], account=account, provider="gemini", logf=log)
         if gp.gate("gemini", account, no_pace=args.no_pace, logf=log) == gp.RC_WAIT:
             log("   ⏸ 节奏闸门：本张不等了（这个号的今日/本小时节奏已用满），交给上层换号或下一轮")
             return RC_FAIL

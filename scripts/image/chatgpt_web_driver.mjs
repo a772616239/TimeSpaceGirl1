@@ -37,9 +37,20 @@ const outPath = arg('out');
 const timeoutMs = Number(arg('timeout', '300')) * 1000;
 const pwPath = arg('pw');
 const chatUrl = arg('url', 'https://chatgpt.com/');
+// 🔴 2026-11-04：纯文本心跳模式，与 gemini_web_driver.mjs 的 --text-ping 对齐。
+//    不传参考图、不建图，只发一句话等一句回复（会话保活 + 早发现登录态掉了）。
+//    加它的原因：gen_pace 原来把心跳硬编码发给 gen_gemini，**GPT 号的心跳戳的是 Gemini 页面**
+//    —— 既养不了 GPT 的会话，又白给 Google 那边多送一次请求（2026-10-30 刚因为节奏被封过号）。
+//    心跳必须打在自己这条通道上。
+const textPing = argv.includes('--text-ping');
+const keepOpen = argv.includes('--keep-open');
 
-if (!imagePath || !promptFile || !outPath || !pwPath) {
-  console.error('[driver] 参数不全');
+if (!promptFile || !outPath || !pwPath) {
+  console.error('[driver] 参数不全（需要 --prompt-file --out --pw）');
+  process.exit(1);
+}
+if (!textPing && !imagePath) {
+  console.error('[driver] 参数不全（出图模式还需要 --image）');
   process.exit(1);
 }
 
@@ -281,9 +292,22 @@ const writeFail = (obj) => {
     log('失败证据落盘失败', e?.message ?? e);
   }
 };
+// 心跳证据：<out>.ping.json，与 gemini_web_driver.mjs 同名同结构，gen_pace 直接读。
+const pingPath = `${outPath}.ping.json`;
+const writePing = (obj) => {
+  try {
+    fs.writeFileSync(pingPath, JSON.stringify({
+      mode: 'text-ping', ok: !!obj.ok, prompt, url: safeUrl(),
+      at: new Date().toISOString(), ...obj,
+    }, null, 2));
+  } catch (e) {
+    log('心跳证据落盘失败', e?.message ?? e);
+  }
+};
 // 🔴 上一轮的失败证据必须清掉：否则「这次其实成功了」也会被上层读成额度用尽。
 try {
   fs.rmSync(failPath, { force: true });
+  fs.rmSync(pingPath, { force: true });
 } catch {
   /* ignore */
 }
@@ -299,12 +323,36 @@ try {
   // 复用外部浏览器（如 AdsPower 的 SunBrowser）时，那个 profile 里可能开着七八个标签页。
   // 直接拿 pages()[0] 会把用户正在看的页面导航走，所以：已登录的 chatgpt 标签优先复用，
   // 没有就新开一个，绝不抢别人的 tab。
+  // 🔴 2026-11-04 实测事故：心跳沿用「优先复用 chatgpt 标签页」的逻辑，正好挑中 Jenkins
+  //    出图任务正在跑的那一页（URL /c/6aeacfb0-…，当时显示「正在创建图像 22%」），把保活文案
+  //    插进了业务对话里 —— 既污染上下文，又可能打断正在生成的图。
+  //    结论：心跳一律开一个一次性标签页，用完关掉，绝不碰业务页。
   const pages = ctx.pages();
+  // 心跳新开标签会把浏览器的前台抢走，业务标签被切到后台后 Chrome 可能把它冻结，
+  // 正在跑的出图就停在半路。所以记下业务页，退出前把它顶回前台。
+  const bizPage = pages.find((p) => /chatgpt\.com/.test(p.url())) ?? null;
+  const pingPage = textPing ? await ctx.newPage() : null;
   page =
-    pages.find((p) => /chatgpt\.com/.test(p.url())) ??
+    pingPage ??
+    bizPage ??
     (pages.length && !process.env.PW_KEEP_BROWSER ? pages[0] : null) ??
     (await ctx.newPage());
   page.setDefaultTimeout(60000);
+  // 心跳的所有退出路径都走这里：先关掉一次性标签页，把前台还给业务页，再退出。
+  const endPing = async (code) => {
+    // 顺序要紧：必须先关标签页再断连。反过来的话 close() 会抛「连接已关闭」，
+    // 心跳的一次性标签就留在业务 profile 里了（2026-11-04 实测残留一页 mock）。
+    try {
+      if (pingPage && !keepOpen) await pingPage.close();
+    } catch { /* 关不掉不影响退出 */ }
+    try {
+      if (bizPage && !bizPage.isClosed()) await bizPage.bringToFront();
+    } catch { /* 业务页可能已被关掉 */ }
+    // 🔴 不要在这里再调 browser.close()：它是 connectOverCDP 连上来的外部 Chrome，
+    //    close() 会先断开连接，之后 pingPage.close() 就抛「Target closed」，
+    //    一次性标签页反而留在业务 profile 里（2026-11-04 实测残留）。进程退出即可断连。
+    process.exit(code);
+  };
 
   // 🔴 2026-10-20 实测：ChatGPT 会弹一个 codex 推广对话框（`.codex-dialog-overlay`），
   //    遮罩吃掉 pointer events ⇒ 「发送」按钮 click 必然 60s 超时，整轮白跑。
@@ -335,6 +383,156 @@ try {
       return false;
     }
   };
+
+  // ──────────────────────────────────────────────── 心跳模式（--text-ping）
+  // 与 gen_gemini.py --text-ping 对称：不发图、不取图，只往当前会话里发一行字、等一句回复。
+  // 目的有二：① 会话保活（长时间只建图不说话的会话更像脚本）；② 早暴露登录态掉了。
+  if (textPing) {
+    log('心跳模式：只发文本，不出图');
+    if (!/chatgpt\.com/.test(page.url())) {
+      await page.goto(chatUrl, { waitUntil: 'domcontentloaded', timeout: 60000 });
+      await sleep(3000);
+    }
+    const pingUrl = page.url();
+    if (/\/auth\/|\/log[-_]?in/.test(pingUrl)) {
+      log(`心跳失败：未登录（${pingUrl}）`);
+      await endPing(3);
+    }
+    const headPing = await page.evaluate(() => (document.body.innerText || '').slice(0, 600));
+    if (/Just a moment|Checking your browser|verify you are human|确认您是人类/i.test(headPing)) {
+      log('心跳失败：被人机验证挡住');
+      await endPing(3);
+    }
+    if (/^\s*Skip to content\s*\|/i.test(headPing) || /Get responses tailored to you/i.test(headPing)) {
+      log('心跳失败：页面是未登录营销页');
+      await endPing(3);
+    }
+
+    await clearOverlays();
+    const composer = page.locator('#prompt-textarea, div[contenteditable="true"]').first();
+    try {
+      await composer.waitFor({ state: 'visible', timeout: 40000 });
+      await composer.click();
+    } catch (e) {
+      log('心跳失败：找不到输入框', e?.message ?? e);
+      await endPing(1);
+    }
+    await page.keyboard.insertText(prompt);
+    await sleep(900);
+
+    let sent = false;
+    const sendBtn = page.locator('[data-testid="send-button"], button[aria-label*="Send"], ' +
+      'button[aria-label*="发送"]').first();
+    for (let i = 0; i < 6 && !sent; i++) {
+      try {
+        if (await sendBtn.count()) {
+          await sendBtn.click({ timeout: 10000 });
+          sent = true;
+          break;
+        }
+      } catch { /* 按钮被遮住，下面统一兜底 */ }
+      await clearOverlays();
+      await sleep(500);
+    }
+    if (!sent) {
+      try {
+        await composer.press('Enter');
+        sent = true;
+      } catch (e) {
+        log('心跳失败：发送不出去', e?.message ?? e);
+        await endPing(1);
+      }
+    }
+    log('心跳已发送，等回复…');
+    await sleep(2500);
+
+    // 回复判据：assistant 气泡的最后一条非空文本，且没有 stop 按钮 / 生成中迹象。
+    // 不比对 body 长度差 —— ChatGPT 侧栏会自己变动，长度差会误判成「有回复」。
+    // 🔴 2026-11-04 实测：页面已改版，`data-message-author-role` 与 `data-testid="send-button"`
+    //    全都不存在了（91 个 button 零个 data-testid）。当前生效的钩子是
+    //    `[data-conversation-role="user"|"assistant"]`，文字前面还带「你说：」「ChatGPT 说：」
+    //    的 sr-only 前缀。用旧选择器会「消息明明发出去了、回复也回来了」却判成超时。
+    const pingState = () => page.evaluate(() => {
+      // 🔴 2026-11-04 实测第二次：只做正则替换，会把 sr-only 前缀吃成「ChatGPT」三个字就当成回复。
+      //    正确做法是先把 .sr-only 节点整块删掉再取文本；删完仍为空才退回正则，并丢弃纯标签行。
+      const clean = (el) => {
+        try {
+          const clone = el.cloneNode(true);
+          clone.querySelectorAll('.sr-only, [class*="sr-only"]').forEach((n) => n.remove());
+          return String(clone.innerText || '').trim();
+        } catch {
+          return '';
+        }
+      };
+      const arr = document.querySelectorAll('[data-conversation-role="assistant"]');
+      const lastEl = arr.length ? arr[arr.length - 1] : null;
+      let last = lastEl ? clean(lastEl) : '';
+      if (!last && lastEl) {
+        last = String(lastEl.innerText || '')
+          .replace(/^\s*(你说|您说|你说的|你说了|ChatGPT\s*说|You said)\s*[：:]\s*/i, '')
+          .trim();
+      }
+      // 只剩说话人标签（"ChatGPT"）等于没有正文，不能当成回复。
+      if (/^(ChatGPT|You said|你说|您说)$/i.test(last)) last = '';
+      // 生成中：新版没有 stop-button 的 data-testid，只能按 aria-label 文本认，
+      // 再退一步看 composer 里有没有「停止」类按钮。
+      const busy = [...document.querySelectorAll('button')].some((b) => {
+        const s = `${b.getAttribute('aria-label') || ''}|${b.getAttribute('data-testid') || ''}`;
+        return /stop|停止|中止|停止生成|Stop generating/i.test(s);
+      });
+      return { n: arr.length, last, busy, body: (document.body.innerText || '').slice(-800) };
+    });
+
+    const pingDeadline = Date.now() + timeoutMs;
+    let reply = '';
+    let lastWhy = '';
+    // 采信要等稳定：连续两轮读到同一段非空正文、且没有生成中迹象，才算拿到回复。
+    // 只读到一次就收，会撞上「气泡刚建好、文字还没流出来」的半成品。
+    let prevLast = '';
+    let stable = 0;
+    while (Date.now() < pingDeadline) {
+      let st;
+      try {
+        st = await page.evaluate(snapshot, { alts: GEN_ALT, quota: QUOTA_SRC, refusal: REFUSAL_SRC });
+      } catch (e) {
+        lastWhy = `页面读取失败：${e?.message ?? e}`;
+        await sleep(2500);
+        continue;
+      }
+      if (st.quota?.hit) {
+        log(`心跳：额度用尽 —— ${String(st.quota.line || '').slice(0, 120)}`);
+        writePing({ ok: false, reason: 'quota', detail: String(st.quota.line || '').slice(0, 300) });
+        await endPing(4);
+      }
+      if (st.refusal?.hit) {
+        log('心跳：页面出现异常提示（可能是登录/风控页）');
+        writePing({ ok: false, reason: 'refusal', detail: String(st.refusal.line || '').slice(0, 300) });
+        await endPing(3);
+      }
+      const ps = await pingState().catch(() => null);
+      if (ps) {
+        if (ps.last) {
+          stable = ps.last === prevLast ? stable + 1 : 0;
+          prevLast = ps.last;
+          if (!ps.busy && (stable >= 1 || ps.last.length >= 24)) { reply = ps.last; break; }
+          lastWhy = '正文还在流式输出';
+        } else if (!ps.busy && ps.n > 0) {
+          // 有 assistant 气泡但正文还没渲染出来：再等一轮，别急着判死
+          lastWhy = '气泡为空（可能在渲染）';
+        }
+      }
+      await sleep(2000);
+    }
+
+    if (!reply) {
+      log(`心跳没拿到回复（${lastWhy || '超时'}）`);
+      writePing({ ok: false, reason: 'ping-no-reply', detail: lastWhy || 'timeout' });
+      await endPing(1);
+    }
+    log(`✅ 心跳有回复：${reply.slice(0, 80).replace(/\s+/g, ' ')}`);
+    writePing({ ok: true, reply });
+    await endPing(0);
+  }
 
   log('打开新对话');
   const grabExisting = argv.includes('--grab-existing');
@@ -390,6 +588,10 @@ try {
     }
   }
 
+  // 🔴 `staleSrcs` 必须在这里声明：下面上传段要先记「页面上已有的生成图」，
+  //    而声明原本放在等图段（晚 50 行）= TDZ，抛的 ReferenceError 被空 catch 吞掉，
+  //    「只认新出现的图」这道防串图的闸从来没生效过（2026-11-04 读码发现）。
+  let staleSrcs = new Set();
   // 1) 上传参考图
   if (!grabExisting) {
     // 🔴 2026-10-22 实测（就是这条把 02 的成品写成了 01 的图）：
@@ -451,7 +653,6 @@ try {
   let pollFails = 0;
   let lastSt = null;
   // 发送前就在页面上的生成图（上一轮的），本次一律不认，见上传那段的注释
-  let staleSrcs = new Set();
 
   // 🔴 2026-10-20 实测：等图过程中整页偶发被关（Target page/context/browser has been closed），
   //    那一次图其实已经生成好了，只是再也取不到 ⇒ 白等 + 白烧额度。
@@ -585,6 +786,48 @@ try {
   process.exit(0);
 } catch (e) {
   log('异常', e?.message ?? e);
+  // ★ 2026-12-09：异常路径必须留证据。此前 `locator.waitFor: Timeout 40000ms` 只打了一行，
+  //   上层（gen_chatgpt_web → Jenkins）无法区分「ChatGPT 改版把 composer 换了」「登录态掉了」
+  //   「被 CF 挡在验证页」——这三者在这一行日志里长得一模一样，只能靠猜（TD 抖音出图
+  //   2026-11-20 之后连续 19 天全是这个形态，全靠历史图兜着）。
+  //   这里在退出前把「页面到底长什么样」落成结构化证据 + 截图，谁修都不用再复现。
+  try {
+    const msg = String(e?.message ?? e).slice(0, 300);
+    if (page && !(page.isClosed && page.isClosed())) {
+      const ev = { reason: 'exception', message: msg };
+      try { ev.title = await page.title(); } catch { /* ignore */ }
+      try {
+        ev.counts = await page.evaluate(() => ({
+          prompt_textarea: document.querySelectorAll('#prompt-textarea').length,
+          ce_div: document.querySelectorAll('div[contenteditable="true"]').length,
+          any_ce: document.querySelectorAll('[contenteditable]').length,
+          prosemirror: document.querySelectorAll('.ProseMirror').length,
+          textarea: document.querySelectorAll('textarea').length,
+          file_input: document.querySelectorAll('input[type="file"]').length,
+          send_btn: document.querySelectorAll('[data-testid="send-button"]').length,
+          iframes: document.querySelectorAll('iframe').length,
+          shadow_hosts: [...document.querySelectorAll('*')].filter((n) => n.shadowRoot).length,
+          buttons: document.querySelectorAll('button').length,
+        }));
+      } catch { /* ignore */ }
+      try {
+        ev.body_head = (await page.evaluate(() => (document.body ? document.body.innerText : '') || ''))
+          .replace(/\s+/g, ' ').slice(0, 300);
+      } catch { /* ignore */ }
+      try {
+        const shot = `${outPath}.fail.png`;
+        await page.screenshot({ path: shot });
+        ev.screenshot = shot;
+      } catch { /* ignore */ }
+      writeFail(ev);
+      log(`页面证据：title=${ev.title || '-'} counts=${JSON.stringify(ev.counts || {})}`);
+      if (ev.body_head) log(`页面正文：${ev.body_head}`);
+    } else {
+      writeFail({ reason: 'exception', message: msg });
+    }
+  } catch (e2) {
+    log('异常证据落盘失败', e2?.message ?? e2);
+  }
   process.exit(1);
 } finally {
   // 🔴 复用别人的浏览器时只断开连接，绝不能把它关掉（browser.close() 对 CDP 连接

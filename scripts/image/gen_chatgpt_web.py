@@ -203,6 +203,25 @@ def copy_min_profile(dest: Path, profile: str) -> bool:
     ls = CHROME_DATA / "Local State"
     if ls.is_file():
         shutil.copy2(ls, dest / "Local State")
+
+    # ★ 2026-12-09：只搬 Cookies/Preferences 的时代结束了。
+    #   ChatGPT 新版前端（用户 profile 里已有 `codex_composer_mode` 这个 cookie，说明首页
+    #   已切到 Codex 风格 composer）把「登录后进入工作区」的会话状态放在 Local Storage；
+    #   缺了它，页面骨架能渲染、附件按钮（input[type=file]）也在，但 composer 永远挂不出来
+    #   —— 表现就是 `locator.waitFor('#prompt-textarea, div[contenteditable="true"]')`
+    #   40s 超时。TD 抖音出图 2026-11-20 22:07 之后连续 19 天全是这个形态。
+    #   体积可控（Local Storage ~14MB / Session Storage ~24KB），IndexedDB 动辄几百 MB 仍不搬。
+    #   复制失败只告警不阻断：老账号缺存储也该继续走心跳/出图流程。
+    #   关闭开关：TD_GEN_PROFILE_STORAGE=0
+    if str(os.environ.get("TD_GEN_PROFILE_STORAGE", "1")).strip().lower() not in ("0", "false", "no", "off", ""):
+        for sub in ("Local Storage", "Session Storage"):
+            s = src / sub
+            if not s.is_dir():
+                continue
+            try:
+                shutil.copytree(s, dest / profile / sub, dirs_exist_ok=True)
+            except Exception as exc:  # noqa: BLE001
+                log(f"⚠ 复制 {sub} 失败（忽略，继续）：{exc}")
     return True
 
 
@@ -219,9 +238,73 @@ def wait_cdp(port: int, deadline: float) -> bool:
     return False
 
 
+def text_ping(prompt_file: Path, out: Path, port: int, timeout: int) -> int:
+    """纯文本心跳：只发一句话等一句回复，不建图。与 gen_gemini.py --text-ping 对称。
+
+    🔴 为什么需要它（2026-11-04 用户报障）：
+       gen_pace._ping_once 以前把心跳**硬编码**发给 gen_gemini.py，于是 GPT 账号的心跳
+       实际戳的是 Gemini 页面 —— 既养不了 GPT 的会话，又白给 Google 多送一次请求
+       （2026-10-30 刚因为出图节奏被判「绕过用量限制」封过号）。心跳必须打在自己这条通道上。
+
+    退出码对齐 gen_pace.maybe_heartbeat 的判读口径（和 gen_gemini 的 text-ping 一致）：
+       0 = 有回复（会话活着）
+       3 = 需要登录 / 被拦 → gen_pace 记 no_google，24h 内不再戳这台
+       4 = 额度/频率受限 → 只记日志，不封号
+       1 = 其它失败
+    """
+    node, pw = find_node(), find_playwright_core()
+    if not node or not pw:
+        log(f"🔴 心跳缺少依赖：node={node} playwright-core={pw}")
+        return RC_FAIL
+    if not DRIVER.is_file():
+        log(f"🔴 缺驱动 {DRIVER}")
+        return RC_FAIL
+    if not wait_cdp(port, time.time() + 5):
+        log(f"🔴 心跳：端口 {port} 上没有 CDP 服务")
+        # 不能返回 3：gen_pace 把 rc==3 读成「这台没登录 → 24h 别再戳」。
+        # 端口不通只说明浏览器这会儿不在，下次开了就该照常戳，所以按普通失败报。
+        return RC_FAIL
+
+    out.parent.mkdir(parents=True, exist_ok=True)
+    out.unlink(missing_ok=True)
+    env = dict(os.environ)
+    env["NO_PROXY"] = "127.0.0.1,localhost"
+    env["no_proxy"] = "127.0.0.1,localhost"
+    env["PW_KEEP_BROWSER"] = "1"          # 窗口是用户自己的浏览器，只断不关
+    cmd = [node, str(DRIVER), "--cdp", f"http://127.0.0.1:{port}",
+           "--prompt-file", str(prompt_file), "--out", str(out),
+           "--timeout", str(timeout), "--pw", pw, "--text-ping"]
+    log(f"   driver: chatgpt_web_driver  port={port}  文本心跳")
+    try:
+        drv = subprocess.run(cmd, timeout=timeout + 120, env=env)
+    except subprocess.TimeoutExpired:
+        log("🔴 心跳超时（driver 没在预算内返回）")
+        return RC_FAIL
+    rc = drv.returncode
+    if rc == 0:
+        log("   ✅ 心跳：有回复")
+        return RC_OK
+    if rc == 4:
+        log("   ⚠ 心跳：ChatGPT 返回额度/频率受限（号还在，只是被限了）")
+        return 4
+    if rc == 3:
+        log("   ⚠ 心跳：需要登录 / 被人机验证挡住（这台浏览器没有可用的 GPT 登录态）")
+        return 3
+    ping = Path(str(out) + ".ping.json")
+    if ping.is_file():
+        try:
+            d = json.loads(ping.read_text(encoding="utf-8"))
+            if d.get("detail"):
+                log(f"   心跳结论：{str(d['detail'])[:200]}")
+        except Exception:                                    # noqa: BLE001
+            pass
+    log(f"   🔴 心跳失败（driver rc={rc}）")
+    return RC_FAIL
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description="用 Chrome 登录态驱动 chatgpt.com 出图")
-    ap.add_argument("--image", required=True, help="作为参考图的本地文件")
+    ap.add_argument("--image", default="", help="作为参考图的本地文件（--text-ping 时不需要）")
     ap.add_argument("--prompt-file", required=True, help="提示词文件（restyle_pipeline prompt 的输出）")
     ap.add_argument("--out", required=True, help="生成图落盘路径")
     ap.add_argument("--proxy", default=os.environ.get("CHATGPT_PROXY", ""),
@@ -290,15 +373,17 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--keep-browser-on-exhaust", action="store_true",
                     help="额度用尽后**不关**那台浏览器（默认关：省内存，也顺手把号放回池子）")
     # 🔴 2026-10-26（用户要求）：**同一个号两条通道**。GPT 额度用尽时先别换号 ——
-    #    在**同一台浏览器**上改用第二通道（默认 gemini）接着画，两条都画不了才换号。
+    #    在**同一台浏览器**上改用第二通道接着画，两条都画不了才换号。
     #    这样一个号的可用额度 = chatgpt 的 6~9 张 + gemini 那一份（按 Google 账号算）。
-    # 🔴 2026-10-26（用户要求）：**默认就开这条链**，不是「谁记得传参数谁才有」。
-    #    所有绘图管线（XZ-Art-Restyle / TS-Art-Restyle / TS-Art-Translate / batch_restyle）
-    #    都是直接/间接调这个脚本，默认开在库里 ⇒ 任何一个口子都不会漏掉 gemini 那份额度。
-    #    要关：--second-provider none 或 export SECOND_PROVIDER=none。
-    ap.add_argument("--second-provider", default=os.environ.get("SECOND_PROVIDER", "gemini"),
-                    help="第二出图通道（目前支持 gemini，默认开）。GPT 额度用尽后在同一台浏览器上"
-                         "接着画，都画不了才换号。none=关闭（老行为：GPT 空即换号）")
+    # 🔴 2026-11-01（用户要求，**反转了上面这条的默认**）：Google 封号太狠
+    #    （2026-10-30 因出图节奏被判绕过用量限制直接封），第二通道默认**关**。
+    #    以前默认开在库里，是为了「任何一个口子都不漏掉 gemini 那份额度」；
+    #    现在反过来 —— 任何没显式要 gemini 的调用都不许碰它：
+    #      要开：--second-provider gemini，或 export SECOND_PROVIDER=gemini。
+    #    各 job 侧的显式开关是 GOOGLE_ART（默认 false），见 .jenkins/jobs/TS-Art-*.groovy。
+    ap.add_argument("--second-provider", default=os.environ.get("SECOND_PROVIDER", "none"),
+                    help="第二出图通道（目前支持 gemini，**默认关**）。GPT 额度用尽后在同一台浏览器上"
+                         "接着画，都画不了才换号。none=关闭（默认：GPT 空即换号，不碰 Google 账号）")
     ap.add_argument("--second-image", default=os.environ.get("SECOND_IMAGE", ""),
                     help="第二通道的参考图。**`none` = 纯文生图，一张图都不传**（推荐，不拿原图当种子）；"
                          "留空=沿用 --image；给路径=i2i 拿它当参考图（会继承原构图/配色）")
@@ -307,7 +392,28 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--second-timeout", type=int, default=int(os.environ.get("GEM_TIMEOUT", "300")),
                     help="第二通道单张等图上限（秒）")
     ap.add_argument("--check-only", action="store_true", help="只做连通性与登录态预检")
+    # 🔴 2026-11-04：心跳必须打在自己这条通道上。以前 gen_pace 把 GPT 号的心跳发给
+    #    gen_gemini.py，戳的是 Gemini 页面 —— 养不了 GPT 会话，还平白给 Google 多送请求。
+    ap.add_argument("--text-ping", dest="text_ping", action="store_true",
+                    help="纯文本心跳：不发图、不取图，只发一句话等一句回复"
+                         "（会话保活用，由 gen_pace.maybe_heartbeat 调用；不需要 --image）")
     args = ap.parse_args(argv)
+
+    # 心跳走独立短路：不碰额台账、不做代理探测、不换号 —— 它只该说一句话就回来。
+    # 位置必须在这里，晚一步就会先撞上「参考图/提示词不存在」之类的出图校验。
+    if args.text_ping:
+        if not args.prompt_file or not args.out:
+            log("🔴 心跳需要 --prompt-file 与 --out")
+            return RC_USAGE
+        pf = Path(args.prompt_file).expanduser().resolve()
+        if not pf.is_file():
+            log(f"🔴 提示词不存在：{pf}")
+            return RC_USAGE
+        # 故意不在这里做 probe_any：那是一次最长 12s×2 的 TLS 探测，
+        # 心跳本身只要 5~30 秒，加进去等于把保活成本翻倍；而且浏览器通道自带代理，
+        # 探测不通也不代表发不出去（2026-10-21 实测过直连 403、浏览器照常出图）。
+        return text_ping(pf, Path(args.out).expanduser().resolve(),
+                         args.port, args.timeout)
 
     image = Path(args.image).expanduser().resolve()
     prompt_file = Path(args.prompt_file).expanduser().resolve()
@@ -367,6 +473,21 @@ def main(argv: list[str] | None = None) -> int:
                 return RC_WARN
         log("🔴 钉住的那台也没拿到图（换号链已走完）")
         return RC_WARN
+
+    # 🔴 显式指定了 AdsPower 账号（--adspower-profiles）⇒ 直接从它起手，别先撞本机 Chrome。
+    #   2026-12-09 实测（用户「打开 AdsPower 了，你再试试」）：本机 temp profile 解不开
+    #   cookie（macOS 把解密钥匙放 Keychain，profile 副本带不走）⇒ 页面永远「未登录」，
+    #   driver 返回 rc=1 而不是 rc=4。而换号链只在 rc=4（额度用尽）触发 ⇒ 每晚都死在
+    #   同一处，海报只能拿旧图当底纹。台账既然已经点名某个号，就该先用那个号。
+    _explicit = [x.strip() for x in (args.adspower_profiles or "").split(",") if x.strip()]
+    if _explicit and not args.reuse_cdp and not args.grab_existing and args.auto_fallback:
+        log(f"↪ 显式指定 AdsPower 账号 {','.join(_explicit)} ⇒ 直接从它起手（不先试本机 Chrome）")
+        rc = try_fallback(args, image, prompt_file, out, node, pw, pl=pl, owner=owner)
+        if rc == RC_OK:
+            return RC_OK
+        if rc == RC_REFUSED:
+            return RC_WARN
+        log("⚠ 指定号没拿到图 ⇒ 退回本机 Chrome 再试一次（老路径，兜底用）")
 
     # 🔴 显式 --cdp-port 进来的是「某台已开着的浏览器」，它到底是哪个号由端口反查：
     #    这一步不做，下面画的每一张都绕过这个号自己的额度封锁（2026-10-30 封号的直接原因）。
@@ -946,7 +1067,9 @@ def _pace(account: str, port: int | None) -> bool:
         return True
     if port:
         try:
-            gp.maybe_heartbeat(int(port), account=account, logf=log)
+            # 🔴 必须显式声明 provider=chatgpt：账号标识（chrome:/adspower:/cdp:）里没有通道信息，
+            #    不传就会退回默认的 gemini —— 那正是 2026-11-04 用户报的「GPT 的防封占位发去了 Gemini」。
+            gp.maybe_heartbeat(int(port), account=account, provider="chatgpt", logf=log)
         except Exception as e:                                # noqa: BLE001
             log(f"⚠ 保活心跳失败（{e}）—— 不影响出图")
     try:
@@ -1412,6 +1535,19 @@ def run_once(args, image: Path, prompt_file: Path, out: Path, node: str, pw: str
             log("🔴 driver 退出码 5：模型判定这张图违反内容/安全策略，拒绝生成")
             log(f"   站点原文：{detail.get('message') or '(未取到)'}")
             return RC_REFUSED
+        # ★ 2026-12-09：其它失败（rc=1）以前只打一行「未拿到图片」，而这一档恰恰是
+        #   `composer 等不到` / `页面没加载出来` / `被 CF 挡在验证页` 三种根因的混合体 ——
+        #   在控制台里长得一模一样。driver 现在会把页面证据写进 <out>.fail.json，
+        #   这里把它打进 Jenkins 日志，免得每修一次都要人去 artifacts 里翻文件。
+        detail = read_fail(out)
+        if detail.get("message"):
+            log(f"   失败原因：{detail.get('message')}")
+        if detail.get("counts"):
+            log(f"   页面计数：{json.dumps(detail['counts'], ensure_ascii=False)}")
+        if detail.get("body_head"):
+            log(f"   页面正文：{str(detail['body_head'])[:200]}")
+        if detail.get("url"):
+            log(f"   当前 URL：{detail['url']}")
         log(f"🔴 driver 退出码 {drv.returncode}，未拿到图片")
         return RC_WARN if drv.returncode == 3 else RC_FAIL
     except subprocess.TimeoutExpired:

@@ -181,7 +181,7 @@
 | **TS-Art-Translate** | **战令横幅中文美术字 → 英文版**：圈污染区擦字 → 逐行中位色 + 六边形纹理补底板 → 按已上线英文图层级排白字 → 六项像素验收 → 写回 `ArtFont_en` 并补 `.meta`。缺哪张补哪张 | `MODE=batch` `ASSET=` `FORCE=False` `WRITE=True` | — | **禁止** |
 | **TS-Art-BottomFade** | **底部紫色虚化**（确定性像素工序，**不调 AI**）：末 N px 渐进高斯模糊 + 过渡到紫色 + 末行 alpha 收到 0，让横幅溶进紫色面板而不是一条硬切 | `ASSET=` `PX=130` `RIM=violet` `WRITE_BACK=True` `BACKUP_ROOT=` `COMPRESS=auto` `COMPRESS_MAX_DIFF=6` `FORCE=False` | — | **禁止** |
 | **TS-Art-Frame** | **套外框**（确定性像素工序，**不调 AI**）：亮边 + 墨带 + 菱形网纹 + 45° 切角，画面等比缩进框内、画布尺寸不变。紫框 = `RIM=violet`；像素级验收 11 条 → 可选写回 | `ASSET=` `STYLE=card` `RIM=violet` `RATIO=0.022` `HAIRLINE=False` `WRITE_BACK=True` `BACKUP_ROOT=` `COMPRESS=auto` `COMPRESS_MAX_DIFF=8` `FORCE=False` | — | **禁止** |
-| **TS-Server-Health** | 生产游戏服巡检（只读，默认不发信） | `SEND_MAIL=False` `TO=` | `H 10 * * *` | 允许 |
+| **TS-Server-Health** | 生产游戏服巡检（只读，**默认发信**到 772616239@qq.com） | `SEND_MAIL=True` `TO=` | `H 10 * * *` | 允许 |
 | **TS-Server-Ops** | 服务端/区服运维动作统一入口 | `ACTION=health` `CONFIRM=` `REASON=` | — | 允许 |
 | **TS-Server-Release** | **服务端发包正式服（代码 + 配置表一次发完）**：切 release 分支 → JDK8 编译 → 与线上逐条目 CRC 比对 → 审批 → 备份 → **配置表一起发（调 TS-Table-Sync）** → 注入差异类 → 重启（新代码+新表同时生效）→ 上线自检 → **协议连通自检** → 回写发布记录 → 发布看板 → **异步触发 TS-Server-Health** → **异步触发 TS-Api-Test** | `ACTION=release` `SOURCE_BRANCH=x1-tag-1.2.2` `RELEASE_BRANCH=` `DEPLOY=False` `CONFIRM=` `AUTO_APPROVE=False` `ONLY_CLASSES=` `EXCLUDE_CLASSES=` `RESTART=gameserver` `SYNC_TABLES=True` `PROTO_CHECK=True` `PROTO_LOGIN=False` `PROTO_OPERATOR=` `HEALTH_AFTER=True` `API_TEST_AFTER=True` `API_TEST_SCOPE=全量` `ALLOW_DIRTY=False` `PUSH_BRANCH=True` `ROLLBACK_DIR=` `NOTES=` `SEND_MAIL=False` | — | **禁止** |
 | **TS-Api-Test** | **服务端全量接口测试**：proto 里 372 个 `*_REQUEST` 逐个真发一遍（空 payload），用**服务端日志**判定「接口在不在、进没进 handler」，另查服务端进程有没有被搞挂。每个接口一条 JUnit（有趋势）+ HTML 看板。判红只有一种：日志明确 `request unknow commond` | `TARGET=现网-129.226.213.65` `SCOPE=全量` `UID=` `TIMEOUT=1.5` `BUDGET=900` `ONLY=` `SKIP=` | — | 允许（只发空参数，但用专用测试号） |
@@ -1179,7 +1179,7 @@ org.dom4j.DocumentException: … invalid XML character (Unicode: 0x1b)
 |---|---|---|
 | `TS-Pipeline-Overview` | **UNSTABLE**（#8 / #9 连两次） | 7 通过 · 0 失败 · 1 关注；黄球符合设计 |
 | `TS-Client-Resources`（`ACTION=check`） | **SUCCESS** #1 | 字节码一致性 + AB 就绪体检，真跑了环节 |
-| `TS-Server-Health` | **SUCCESS** #1 | 默认 `SEND_MAIL=false`，只采集不发信 |
+| `TS-Server-Health` | **SUCCESS** #1 | 默认 `SEND_MAIL=true`（2026-12-25 改；详见 #73 发信实测 pass） |
 | `TS-Play-Watch` | **SUCCESS** #2 | 默认 `DRY_RUN=true`，不发信、不写状态 |
 | `TS-Server-Release` | **SUCCESS** #1（2026-10-19，演练） | 7 环节全绿 · 注入 58 条 · 产出 release 分支+记录+tag（本地） |
 

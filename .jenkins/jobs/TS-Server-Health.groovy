@@ -1,10 +1,10 @@
 /**@META
 {
-  "description": "生产游戏服每日巡检（只读）：SSH 采集 → 机器化结论 →（可选）发邮件 → 报告与 JSON 归档。默认只采集不发信，避免与本机既有的 10:00 巡检邮件自动化重复发信。",
+  "description": "生产游戏服每日巡检（只读）：SSH 采集 → 机器化结论 → 发邮件（默认开）→ 报告与 JSON 归档。",
   "concurrent": true,
   "cron": "H 10 * * *",
   "params": [
-    {"name":"SEND_MAIL","type":"bool","default":false,"description":"是否真的发巡检邮件。默认否 —— 本机已有「游戏服每日巡检（10:00 邮件）」自动化，两边都发会重复。要在 Jenkins 里发信再勾"},
+    {"name":"SEND_MAIL","type":"bool","default":true,"description":"是否真的发巡检邮件。默认是（每日 10:25 定时任务会发到 772616239@qq.com）；不想收就取消勾选"},
     {"name":"TO","type":"string","default":"","description":"覆盖收件人邮箱（留空用脚本默认）"}
   ]
 }

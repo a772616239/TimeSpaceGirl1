@@ -119,6 +119,8 @@ curl -X POST -u "$U:$T" -H "$CRUMB" --data-urlencode "DEPLOY=true" --data-urlenc
     归档 21 条（5 文件 + 8 log + 8 stage json），构建历史 #1~#3 逐步修通、#4~#6 红、#7 假红、#8~#9 黄。
   - `TS-Client-Resources`(`ACTION=check`) #1 SUCCESS · `TS-Server-Health` #1 SUCCESS · `TS-Play-Watch` #2 SUCCESS。
   - 三者默认都不发信（`SEND_MAIL=false` / `DRY_RUN=true`），可安全试跑。
+  - ⚠️ 2026-12-25 起 **`TS-Server-Health` 的 `SEND_MAIL` 默认改为 true**（每日 10:25 定时发信到 772616239@qq.com）；
+    10-18~12-24 期间默认 false 且本机邮件自动化已删 ⇒ 连续 2 个月无邮件（#73 实测发信 pass）。
 - 🔴 **闸门自检曾偶发假红**：Jenkins #7 判「发布闸门已被削弱」，而**同一份代码**本地连跑 17 次全绿。
   根因是判定用了 `printf '%s' "$out" | grep -q 拒绝` —— `set -o pipefail` 下 `grep -q` 命中即退、
   写端收 SIGPIPE(141)，「已命中」被读成「未命中」。已改 shell 内建 `[[ "$out" == *"$TAG"* ]]`，
